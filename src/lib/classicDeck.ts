@@ -156,6 +156,23 @@ export function resolveWeightedRound(wtally: WeightedVoteTally): RoundResult {
   return { winner, tally: wtally, wasTie: true };
 }
 
+export function pickGhostWinner(
+  votes: { choice: "A" | "B" | "C"; created_at: string }[],
+  votingOpenedAt: string | null
+): { winner: "A" | "B" | "C" | null; tiedWith: ("A" | "B" | "C")[] } {
+  if (votes.length === 0) return { winner: null, tiedWith: [] };
+  const counts = tallyVotes(votes);
+  const scores = votingOpenedAt
+    ? (() => {
+        const w = weightedTallyVotes(votes, votingOpenedAt);
+        return { A: w.weightedA, B: w.weightedB, C: w.weightedC };
+      })()
+    : { A: counts.A, B: counts.B, C: counts.C };
+  const max = Math.max(scores.A, scores.B, scores.C);
+  const leaders = (["A", "B", "C"] as const).filter((k) => scores[k] === max);
+  return { winner: leaders[0], tiedWith: leaders.length > 1 ? [...leaders] : [] };
+}
+
 // ============================================================
 // Display helpers
 // ============================================================

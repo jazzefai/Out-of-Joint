@@ -36,6 +36,9 @@ export interface Team {
   cohesion: number;
   autonomy: number;
   collapsed: boolean;
+  ghost_economy?: number | null;
+  ghost_cohesion?: number | null;
+  ghost_autonomy?: number | null;
   created_at: string;
 }
 
@@ -106,4 +109,26 @@ export interface CityStats {
   economy: number;
   cohesion: number;
   autonomy: number;
+}
+
+// ============================================================
+// Ghost round (non-scoring counterfactual after every city collapses)
+// ============================================================
+
+export interface GhostTeamOutcome {
+  teamId: string;
+  name: string;
+  votes: { A: number; B: number; C: number; total: number };
+  winner: "A" | "B" | "C" | null;
+  tiedWith: ("A" | "B" | "C")[];
+  delta: StatDelta | null;
+  before: StatDelta;
+  after: StatDelta | null;
+  survives: boolean | null;
+}
+
+export interface GhostOutcome {
+  round: number;
+  title: string;
+  teams: GhostTeamOutcome[];
 }

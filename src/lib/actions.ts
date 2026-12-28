@@ -8,10 +8,39 @@ import {
   tallyVotes,
   weightedTallyVotes,
   resolveWeightedRound,
+  pickGhostWinner,
 } from "@/lib/classicDeck";
-import type { PlayMode, RoundPhase, StatDelta } from "@/types";
+import type { GhostOutcome, GhostTeamOutcome, PlayMode, RoundPhase, StatDelta } from "@/types";
 
 const db = () => createServiceClient();
+
+type Stats = { economy: number; cohesion: number; autonomy: number };
+
+// Ghost stats let a collapsed city keep playing for no points. They never touch
+// the real stats or the collapsed flag, and errors here must never break a round.
+function ghostStatsOf(t: Record<string, unknown>): Stats | null {
+  if (t.ghost_economy == null) return null;
+  return {
+    economy: t.ghost_economy as number,
+    cohesion: t.ghost_cohesion as number,
+    autonomy: t.ghost_autonomy as number,
+  };
+}
+
+async function saveGhost(
+  client: ReturnType<typeof db>,
+  teamId: string,
+  s: Stats
+): Promise<void> {
+  try {
+    await client
+      .from("teams")
+      .update({ ghost_economy: s.economy, ghost_cohesion: s.cohesion, ghost_autonomy: s.autonomy })
+      .eq("id", teamId);
+  } catch {
+    // ghost columns may not exist yet (migration 002); scoring is unaffected
+  }
+}
 
 // ============================================================
 // Create room
@@ -113,6 +142,11 @@ export async function applyBaseEffect(
     const card = getCard(room.current_round);
     const delta: StatDelta = card.baseEffect;
 
+    const ghostMode = room.mode === "teams";
+    const { data: prevCollapsed } = ghostMode
+      ? await client.from("teams").select("*").eq("room_id", roomId).eq("collapsed", true)
+      : { data: null };
+
     // Apply to all non-collapsed teams
     const { data: teams } = await client
       .from("teams")
@@ -131,7 +165,14 @@ export async function applyBaseEffect(
           .from("teams")
           .update({ ...updated, collapsed })
           .eq("id", team.id);
+        if (ghostMode && collapsed) await saveGhost(client, team.id, updated);
       }
+    }
+
+    // Ghost cities feel the same base effect (no points)
+    for (const team of prevCollapsed ?? []) {
+      const start = ghostStatsOf(team) ?? team;
+      await saveGhost(client, team.id, applyDelta(start, delta));
     }
 
     // Check if all teams collapsed
@@ -215,6 +256,11 @@ export async function applyNetEffect(
 
     if (!room) throw new Error("Room not found");
 
+    const ghostMode = room.mode === "teams";
+    const { data: prevCollapsed } = ghostMode
+      ? await client.from("teams").select("*").eq("room_id", roomId).eq("collapsed", true)
+      : { data: null };
+
     const { data: teams } = await client
       .from("teams")
       .select("*")
@@ -286,6 +332,20 @@ export async function applyNetEffect(
           .from("teams")
           .update({ ...updated, collapsed })
           .eq("id", team.id);
+        if (collapsed) await saveGhost(client, team.id, updated);
+      }
+
+      // Cities that were already collapsed keep voting as ghosts (no points)
+      for (const team of prevCollapsed ?? []) {
+        const { data: ghostVotes } = await client
+          .from("votes")
+          .select("choice, created_at")
+          .eq("team_id", team.id)
+          .eq("round", room.current_round);
+        const { winner } = pickGhostWinner(ghostVotes ?? [], votingOpenedAt);
+        if (!winner) continue;
+        const start = ghostStatsOf(team) ?? team;
+        await saveGhost(client, team.id, applyDelta(start, card.options[winner]));
       }
     }
 
@@ -362,6 +422,139 @@ export async function endGame(
     const roomId = await assertHost(code, hostSecret);
     await db().from("rooms").update({ phase: "finished" }).eq("id", roomId);
     return {};
+  } catch (e: unknown) {
+    return { error: (e as Error).message };
+  }
+}
+
+// ============================================================
+// Ghost round: after every city has collapsed, let players vote anyway and
+// show what the winning policy would have done. Nothing here changes scoring.
+// ============================================================
+export async function openGhostVoting(
+  code: string,
+  hostSecret: string,
+  durationSeconds = 60
+): Promise<{ error?: string }> {
+  try {
+    const roomId = await assertHost(code, hostSecret);
+    const client = db();
+
+    const { data: room } = await client
+      .from("rooms")
+      .select("current_round, phase")
+      .eq("id", roomId)
+      .single();
+    if (!room) throw new Error("Room not found");
+    if (room.phase !== "collapsed") {
+      throw new Error("Ghost voting is only available after every city has collapsed");
+    }
+
+    const { data: teams } = await client.from("teams").select("*").eq("room_id", roomId);
+    if (!teams?.length || !teams.every((t) => t.collapsed)) {
+      throw new Error("Ghost voting needs every city to be collapsed");
+    }
+
+    // Votes already exist for this round => the collapse came after a real vote,
+    // so the ghost round is the next card, with its base effect applied first.
+    const { count } = await client
+      .from("votes")
+      .select("id", { count: "exact", head: true })
+      .eq("room_id", roomId)
+      .eq("round", room.current_round);
+
+    let round = room.current_round;
+    if ((count ?? 0) > 0) {
+      if (round >= 4) throw new Error("No rounds left to run as a ghost vote");
+      round += 1;
+      const base = getCard(round).baseEffect;
+      for (const team of teams) {
+        if ("ghost_economy" in team) {
+          await saveGhost(client, team.id, applyDelta(ghostStatsOf(team) ?? team, base));
+        } else {
+          await client.from("teams").update(applyDelta(team, base)).eq("id", team.id);
+        }
+      }
+    }
+
+    const now = new Date();
+    await client
+      .from("rooms")
+      .update({
+        current_round: round,
+        phase: "voting_open",
+        voting_opened_at: now.toISOString(),
+        voting_ends_at: new Date(now.getTime() + durationSeconds * 1000).toISOString(),
+      })
+      .eq("id", roomId);
+    return {};
+  } catch (e: unknown) {
+    return { error: (e as Error).message };
+  }
+}
+
+export async function getGhostOutcome(
+  code: string
+): Promise<GhostOutcome | { error: string }> {
+  try {
+    const client = db();
+    const { data: room } = await client
+      .from("rooms")
+      .select("id, mode, current_round, phase, voting_opened_at")
+      .eq("code", code)
+      .single();
+    if (!room) return { error: "Room not found" };
+    if (room.phase !== "voting_closed") return { error: "Ghost results are not ready yet" };
+
+    const { data: teams } = await client
+      .from("teams")
+      .select("*")
+      .eq("room_id", room.id)
+      .order("slot");
+    if (!teams?.length || !teams.every((t) => t.collapsed)) {
+      return { error: "This is not a ghost round" };
+    }
+
+    const card = getCard(room.current_round);
+    const { data: votes } = await client
+      .from("votes")
+      .select("choice, created_at, team_id")
+      .eq("room_id", room.id)
+      .eq("round", room.current_round);
+
+    const outcomes: GhostTeamOutcome[] = teams.map((team) => {
+      const teamVotes = (votes ?? []).filter(
+        (v) => room.mode === "whole_room" || v.team_id === team.id
+      );
+      const before: StatDelta = ghostStatsOf(team) ?? {
+        economy: team.economy,
+        cohesion: team.cohesion,
+        autonomy: team.autonomy,
+      };
+      const counts = tallyVotes(teamVotes);
+      const votesSummary = { A: counts.A, B: counts.B, C: counts.C, total: counts.total };
+
+      if (teamVotes.length === 0) {
+        return {
+          teamId: team.id, name: team.name, votes: votesSummary,
+          winner: null, tiedWith: [], delta: null, before, after: null, survives: null,
+        };
+      }
+
+      const { winner: picked, tiedWith } = pickGhostWinner(teamVotes, room.voting_opened_at);
+      const winner = picked!;
+      const delta = card.options[winner];
+      const after = applyDelta(before, delta);
+
+      return {
+        teamId: team.id, name: team.name, votes: votesSummary,
+        winner, tiedWith,
+        delta, before, after,
+        survives: after.economy > 0 && after.cohesion > 0 && after.autonomy > 0,
+      };
+    });
+
+    return { round: room.current_round, title: card.title, teams: outcomes };
   } catch (e: unknown) {
     return { error: (e as Error).message };
   }

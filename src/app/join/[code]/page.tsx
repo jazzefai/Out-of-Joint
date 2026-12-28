@@ -9,6 +9,7 @@ import { CityStatsCard } from "@/components/shared/StatBar";
 import { CountdownTimer } from "@/components/shared/CountdownTimer";
 import { ParticipationMeter } from "@/components/shared/ParticipationMeter";
 import { DeltaBadge } from "@/components/shared/DeltaBadge";
+import { GhostResults } from "@/components/shared/GhostResults";
 import type { Room, Team, Player, Vote } from "@/types";
 
 export default function PlayerRoomPage() {
@@ -24,6 +25,7 @@ export default function PlayerRoomPage() {
   const [myVoteWeight, setMyVoteWeight] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [joining, setJoining] = useState(false);
+  const [joinError, setJoinError] = useState<string | null>(null);
   const [voting, setVoting] = useState(false);
   const [selectedOption, setSelectedOption] = useState<"A" | "B" | "C" | null>(null);
 
@@ -46,8 +48,16 @@ export default function PlayerRoomPage() {
         .insert({ room_id: roomId, session_id: sessionId })
         .select()
         .single();
+      if (created) return created as Player;
 
-      return created as Player | null;
+      // A parallel call may have inserted first; fetch the row that won.
+      const { data: again } = await supabase
+        .from("players")
+        .select("*")
+        .eq("room_id", roomId)
+        .eq("session_id", sessionId)
+        .single();
+      return (again as Player | null) ?? null;
     },
     [sessionId]
   );
@@ -143,13 +153,26 @@ export default function PlayerRoomPage() {
 
   // Join a team
   async function joinTeam(teamId: string) {
-    if (!player) return;
+    if (!room) return;
+    // Teams lock once the game starts; only players with no team yet may pick.
+    if (room.current_round > 0 && player?.team_id) return;
     setJoining(true);
-    await supabase
+    setJoinError(null);
+    const p = player ?? (await ensurePlayer(room.id));
+    if (!p) {
+      setJoinError("Couldn't join. Check your connection and try again.");
+      setJoining(false);
+      return;
+    }
+    const { error } = await supabase
       .from("players")
       .update({ team_id: teamId })
-      .eq("id", player.id);
-    setPlayer((p) => p ? { ...p, team_id: teamId } : p);
+      .eq("id", p.id);
+    if (error) {
+      setJoinError("Couldn't join that city. Try again.");
+    } else {
+      setPlayer({ ...p, team_id: teamId });
+    }
     setJoining(false);
   }
 
@@ -203,6 +226,7 @@ export default function PlayerRoomPage() {
   }
 
   const myTeam = teams.find((t) => t.id === player?.team_id);
+  const ghost = teams.length > 0 && teams.every((t) => t.collapsed);
   const card = room.current_round > 0 ? getCard(room.current_round) : null;
   const totalPlayers = votes.length; // approximate
   const myTeamVotes = myTeam
@@ -232,6 +256,7 @@ export default function PlayerRoomPage() {
             player={player}
             myTeam={myTeam}
             joining={joining}
+            joinError={joinError}
             onJoin={joinTeam}
           />
         )}
@@ -252,6 +277,7 @@ export default function PlayerRoomPage() {
                 player={player}
                 myTeam={undefined}
                 joining={joining}
+                joinError={joinError}
                 onJoin={joinTeam}
               />
             )}
@@ -284,6 +310,22 @@ export default function PlayerRoomPage() {
             )}
 
             {/* Voting open! */}
+            {room.phase === "voting_open" && myTeam?.collapsed && !ghost && (
+              <div className="border border-amber-500/50 bg-amber-500/5 px-4 py-3">
+                <p className="text-amber-400 font-display text-sm uppercase tracking-wider">Ghost city</p>
+                <p className="text-xs text-muted mt-1">
+                  Your city has collapsed, but you can keep playing. Your votes don&apos;t score, and your ghost city keeps going so you can see what would have happened.
+                </p>
+              </div>
+            )}
+            {room.phase === "voting_open" && ghost && (
+              <div className="border border-amber-500/50 bg-amber-500/5 px-4 py-3">
+                <p className="text-amber-400 font-display text-sm uppercase tracking-wider">Ghost vote</p>
+                <p className="text-xs text-muted mt-1">
+                  Your city has collapsed. This vote doesn&apos;t score. You&apos;ll see what your choice would have done.
+                </p>
+              </div>
+            )}
             {room.phase === "voting_open" && (
               <VotingPanel
                 card={card}
@@ -310,7 +352,11 @@ export default function PlayerRoomPage() {
                     <p className="text-sm text-muted">You didn&apos;t vote this round</p>
                   )}
                 </div>
-                <WaitingScreen message="Host is reviewing results…" inline />
+                {ghost ? (
+                  <GhostResults code={code} teamId={myTeam?.id} />
+                ) : (
+                  <WaitingScreen message="Host is reviewing results…" inline />
+                )}
               </div>
             )}
 
@@ -329,6 +375,18 @@ export default function PlayerRoomPage() {
                 {myTeam?.collapsed && (
                   <div className="border border-red-500 px-4 py-3 text-center">
                     <p className="font-display text-red-400 uppercase tracking-wider">City Collapsed</p>
+                  </div>
+                )}
+                {myTeam?.collapsed && !ghost && myTeam.ghost_economy != null && (
+                  <div className="space-y-2">
+                    <p className="section-label">Your ghost city (doesn&apos;t score)</p>
+                    <CityStatsCard
+                      economy={myTeam.ghost_economy}
+                      cohesion={myTeam.ghost_cohesion ?? 0}
+                      autonomy={myTeam.ghost_autonomy ?? 0}
+                      teamName={`${myTeam.name} (ghost)`}
+                      compact
+                    />
                   </div>
                 )}
                 <WaitingScreen message="Next round starting soon…" inline />
@@ -364,6 +422,7 @@ function TeamSelectPanel({
   player,
   myTeam,
   joining,
+  joinError,
   onJoin,
 }: {
   room: Room;
@@ -371,6 +430,7 @@ function TeamSelectPanel({
   player: Player | null;
   myTeam: Team | undefined;
   joining: boolean;
+  joinError: string | null;
   onJoin: (teamId: string) => void;
 }) {
   return (
@@ -407,6 +467,8 @@ function TeamSelectPanel({
           <p className="text-sm text-muted">One city mode — you&apos;re all in this together.</p>
         </div>
       )}
+
+      {joinError && <p className="text-xs text-red-400 text-center">{joinError}</p>}
 
       {myTeam && (
         <p className="text-xs text-muted text-center">

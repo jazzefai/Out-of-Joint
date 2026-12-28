@@ -13,6 +13,7 @@ import {
   advanceRound,
   endGame,
   startRound,
+  openGhostVoting,
 } from "@/lib/actions";
 import { getCard, resolveRound, tallyVotes, weightedTallyVotes, resolveWeightedRound } from "@/lib/classicDeck";
 import type { WeightedVoteTally } from "@/types";
@@ -20,6 +21,7 @@ import { CityStatsCard } from "@/components/shared/StatBar";
 import { ParticipationMeter } from "@/components/shared/ParticipationMeter";
 import { CountdownTimer } from "@/components/shared/CountdownTimer";
 import { DeltaBadge } from "@/components/shared/DeltaBadge";
+import { GhostResults } from "@/components/shared/GhostResults";
 import type { Room, Team, Player, Vote } from "@/types";
 
 export default function HostRoomPage() {
@@ -240,6 +242,7 @@ export default function HostRoomPage() {
         {/* ============ ACTIVE ROUND ============ */}
         {room.current_round > 0 && card && room.phase !== "finished" && room.phase !== "collapsed" && (
           <RoundPanel
+            code={code}
             room={room}
             card={card}
             teams={teams}
@@ -274,7 +277,12 @@ export default function HostRoomPage() {
 
         {/* ============ COLLAPSED ============ */}
         {room.phase === "collapsed" && (
-          <CollapsedPanel teams={teams} />
+          <CollapsedPanel
+            teams={teams}
+            canRunGhost={room.current_round < 4 || votes.length === 0}
+            actionLoading={actionLoading}
+            onRunGhost={() => doAction(() => openGhostVoting(code, hostSecret!))}
+          />
         )}
 
         {/* ============ FINISHED ============ */}
@@ -297,14 +305,20 @@ export default function HostRoomPage() {
             <p className="section-label">City Stats</p>
             <div className="grid grid-cols-1 gap-2">
               {teams.map((t) => (
-                <CityStatsCard
-                  key={t.id}
-                  economy={t.economy}
-                  cohesion={t.cohesion}
-                  autonomy={t.autonomy}
-                  teamName={room.mode === "teams" ? t.name : "The City"}
-                  compact
-                />
+                <div key={t.id} className="space-y-1">
+                  <CityStatsCard
+                    economy={t.economy}
+                    cohesion={t.cohesion}
+                    autonomy={t.autonomy}
+                    teamName={room.mode === "teams" ? t.name : "The City"}
+                    compact
+                  />
+                  {t.collapsed && t.ghost_economy != null && (
+                    <p className="text-xs text-muted pl-1">
+                      Ghost city (no points): economy {t.ghost_economy}, cohesion {t.ghost_cohesion}, autonomy {t.ghost_autonomy}
+                    </p>
+                  )}
+                </div>
               ))}
             </div>
           </div>
@@ -383,6 +397,7 @@ function LobbyPanel({
 }
 
 function RoundPanel({
+  code,
   room,
   card,
   teams,
@@ -405,6 +420,7 @@ function RoundPanel({
   onNextRound,
   onEndGame,
 }: {
+  code: string;
   room: Room;
   card: ReturnType<typeof getCard>;
   teams: Team[];
@@ -428,6 +444,7 @@ function RoundPanel({
   onEndGame: () => void;
 }) {
   const anyCollapsed = teams.some((t) => t.collapsed);
+  const ghost = teams.length > 0 && teams.every((t) => t.collapsed);
 
   return (
     <div className="space-y-5">
@@ -439,6 +456,15 @@ function RoundPanel({
           <p className="font-display text-xs text-muted mt-1.5 tracking-widest uppercase">Round {room.current_round} of 4</p>
         </div>
       </div>
+
+      {ghost && (
+        <div className="border border-amber-500/50 bg-amber-500/5 px-4 py-3">
+          <p className="text-amber-400 font-display text-sm uppercase tracking-wider">Ghost round</p>
+          <p className="text-xs text-muted mt-1">
+            Every city has collapsed. This vote does not score. It shows what would have happened.
+          </p>
+        </div>
+      )}
 
       {/* Base effect */}
       <div className="card-dark">
@@ -544,9 +570,18 @@ function RoundPanel({
             )}
           </div>
 
-          <button onClick={onApplyNet} disabled={actionLoading} className="btn-primary w-full">
-            Apply Net Effect ({(globalWeightedResult ?? globalResult)?.winner ?? "?"})
-          </button>
+          {ghost ? (
+            <>
+              <GhostResults code={code} />
+              <button onClick={onEndGame} disabled={actionLoading} className="btn-primary w-full">
+                End Game →
+              </button>
+            </>
+          ) : (
+            <button onClick={onApplyNet} disabled={actionLoading} className="btn-primary w-full">
+              Apply Net Effect ({(globalWeightedResult ?? globalResult)?.winner ?? "?"})
+            </button>
+          )}
         </div>
       )}
 
@@ -650,7 +685,17 @@ function VoteSummary({
   );
 }
 
-function CollapsedPanel({ teams }: { teams: Team[] }) {
+function CollapsedPanel({
+  teams,
+  canRunGhost,
+  actionLoading,
+  onRunGhost,
+}: {
+  teams: Team[];
+  canRunGhost: boolean;
+  actionLoading: boolean;
+  onRunGhost: () => void;
+}) {
   const collapsed = teams.filter((t) => t.collapsed);
   return (
     <div className="space-y-6 text-center py-8">
@@ -670,6 +715,18 @@ function CollapsedPanel({ teams }: { teams: Team[] }) {
           Reveal the meltdown ending card from the physical deck. Read it aloud to the table.
         </p>
       </div>
+      {canRunGhost && (
+        <div className="card-dark text-left space-y-3">
+          <p className="section-label">Ghost round (optional)</p>
+          <p className="text-sm text-muted leading-relaxed">
+            Let everyone vote anyway and see what their policy would have done. It does not
+            change the score.
+          </p>
+          <button onClick={onRunGhost} disabled={actionLoading} className="btn-secondary w-full">
+            Run ghost vote
+          </button>
+        </div>
+      )}
     </div>
   );
 }
